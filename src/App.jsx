@@ -3239,7 +3239,15 @@ export default function App() {
       const rem = await storageGet(STORAGE_KEYS.REMINDERS, DEFAULT_REMINDERS);
       const ics = await storageGet(STORAGE_KEYS.ICS_EVENTS, null);
       const icsLU = await storageGet(STORAGE_KEYS.ICS_LAST_UPDATE, null);
-      setWeekPlan(wp);
+      // Pokud je ICS přítomné, vypočítej čerstvý plán PŘED uložením
+      // (jinak by se na chvíli ukázal prázdný plán a pak se přepsal)
+      let finalPlan = wp;
+      if (ics && ics.length > 0) {
+        finalPlan = computeWeekPlanFromICS(ics);
+        await storageSet(STORAGE_KEYS.WEEK_PLAN, finalPlan);
+      }
+      
+      setWeekPlan(finalPlan);
       setChatMessages(ch);
       setEatenMeals(em);
       setExtraMeals(ex);
@@ -3250,14 +3258,6 @@ export default function App() {
       setIcsEvents(ics);
       setIcsLastUpdate(icsLU);
       setLoaded(true);
-      
-      // Auto-sync týdenního plánu z ICS, pokud je ICS přítomné
-      // (vždy, aby se přepočítaly aktivity pro aktuální týden)
-      if (ics && ics.length > 0) {
-        const computedPlan = computeWeekPlanFromICS(ics);
-        setWeekPlan(computedPlan);
-        await storageSet(STORAGE_KEYS.WEEK_PLAN, computedPlan);
-      }
     };
     load();
   }, []);
