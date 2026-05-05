@@ -538,14 +538,15 @@ function getCurrentMonthKey() {
 }
 
 function getDefaultWeekPlan() {
+  // Prázdný plán — uživatel musí nahrát ICS export pro reálné aktivity
   return {
-    0: { activities: [{ type: "school", time: "8:00-14:00" }, { type: "tennis_training", time: "16:00-17:30" }] },
-    1: { activities: [{ type: "school", time: "8:00-14:00" }, { type: "football_training", time: "17:00-18:30" }] },
-    2: { activities: [{ type: "school", time: "8:00-14:00" }] },
-    3: { activities: [{ type: "school", time: "8:00-14:00" }, { type: "tennis_training", time: "16:00-17:30" }] },
-    4: { activities: [{ type: "school", time: "8:00-14:00" }, { type: "football_training", time: "17:00-18:30" }] },
-    5: { activities: [{ type: "rest", time: "" }] },
-    6: { activities: [{ type: "rest", time: "" }] },
+    0: { activities: [] },
+    1: { activities: [] },
+    2: { activities: [] },
+    3: { activities: [] },
+    4: { activities: [] },
+    5: { activities: [] },
+    6: { activities: [] },
   };
 }
 
@@ -622,6 +623,23 @@ function expandRecurringEvents(events, daysAhead = 30) {
   const end = new Date(now.getTime() + daysAhead * 24 * 60 * 60 * 1000);
   const expanded = [];
   
+  // Pomocná funkce — parsuje UNTIL= datum z RRULE
+  const parseUntil = (rrule) => {
+    const match = rrule.match(/UNTIL=(\d{8}T?\d{0,6}Z?)/);
+    if (!match) return null;
+    const s = match[1];
+    try {
+      if (s.length === 8) {
+        return new Date(`${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)}T23:59:59`);
+      }
+      const isUTC = s.endsWith("Z");
+      const clean = s.replace("Z", "");
+      const y = clean.slice(0,4), m = clean.slice(4,6), d = clean.slice(6,8);
+      const hh = clean.slice(9,11), mm = clean.slice(11,13), ss = clean.slice(13,15) || "00";
+      return new Date(`${y}-${m}-${d}T${hh}:${mm}:${ss}${isUTC ? "Z" : ""}`);
+    } catch { return null; }
+  };
+  
   for (const ev of events) {
     const evDate = new Date(ev.date);
     
@@ -629,6 +647,16 @@ function expandRecurringEvents(events, daysAhead = 30) {
       if (evDate >= now && evDate <= end) expanded.push(ev);
       continue;
     }
+    
+    // Pokud má RRULE UNTIL, ověř že už neskončil
+    const untilDate = parseUntil(ev.rrule);
+    if (untilDate && untilDate < now) {
+      // Opakování už skončilo — ignoruj
+      continue;
+    }
+    
+    // Skutečný konec smyčky = min(daysAhead, UNTIL)
+    const effectiveEnd = untilDate && untilDate < end ? untilDate : end;
     
     // Jednoduchá podpora WEEKLY
     if (ev.rrule.includes("FREQ=WEEKLY")) {
@@ -641,11 +669,11 @@ function expandRecurringEvents(events, daysAhead = 30) {
       const startCheck = evDate > now ? evDate : now;
       for (let i = 0; i < daysAhead; i++) {
         const d = new Date(startCheck.getTime() + i * 24 * 60 * 60 * 1000);
-        if (d > end) break;
+        if (d > effectiveEnd) break;
         if (targetDays.includes(d.getDay())) {
           const occ = new Date(d);
           occ.setHours(evDate.getHours(), evDate.getMinutes(), 0, 0);
-          if (occ >= now && occ <= end) {
+          if (occ >= now && occ <= effectiveEnd) {
             expanded.push({ ...ev, date: occ.toISOString(), recurring: true });
           }
         }
@@ -654,10 +682,10 @@ function expandRecurringEvents(events, daysAhead = 30) {
       const startCheck = evDate > now ? evDate : now;
       for (let i = 0; i < daysAhead; i++) {
         const d = new Date(startCheck.getTime() + i * 24 * 60 * 60 * 1000);
-        if (d > end) break;
+        if (d > effectiveEnd) break;
         const occ = new Date(d);
         occ.setHours(evDate.getHours(), evDate.getMinutes(), 0, 0);
-        if (occ >= now && occ <= end) {
+        if (occ >= now && occ <= effectiveEnd) {
           expanded.push({ ...ev, date: occ.toISOString(), recurring: true });
         }
       }
@@ -1037,11 +1065,33 @@ function DayView({ targetDate, weekPlan, eatenMeals, setEatenMeals, points, setP
           {isToday ? "Dnešní" : "Zítřejší"} plán
         </h2>
         <div className="flex flex-wrap gap-2 mb-3">
-          {activities.map((act, i) => (
+          {activities.length === 0 ? (
+            <span className="bg-white/20 backdrop-blur px-3 py-1.5 rounded-full text-sm">
+              🛋️ Žádné aktivity z kalendáře
+            </span>
+          ) : activities.map((act, i) => (
             <ActivityBadge key={i} type={act.type} time={act.time} />
           ))}
         </div>
       </div>
+      
+      {/* Výzva k nahrání ICS pokud nejsou žádné události */}
+      {(!icsEvents || icsEvents.length === 0) && (
+        <div className="bg-blue-50 border-2 border-blue-300 rounded-2xl p-4">
+          <div className="flex items-start gap-3">
+            <Calendar className="text-blue-600 flex-shrink-0 mt-0.5" size={24} />
+            <div>
+              <p className="font-bold text-blue-900 mb-1">📅 Nahrajte kalendář pro reálné aktivity</p>
+              <p className="text-sm text-blue-800 mb-2">
+                Aplikace ještě nezná Bořkův rozvrh tréninků a zápasů. Jděte do záložky <strong>Kalendář</strong> a nahrajte ICS export z Google Calendaru. Plán se automaticky přizpůsobí.
+              </p>
+              <p className="text-xs text-blue-700 italic">
+                Bez kalendáře aplikace neví, kdy má Bořek trénink, zápas nebo volno.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
       
       {/* Reálné události z ICS pro tento den */}
       {icsEvents && icsEvents.length > 0 && (() => {
