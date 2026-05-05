@@ -711,13 +711,18 @@ function classifyEvent(summary) {
   
   const s = summary.toLowerCase();
   
+  // TURNAJE / ZÁPASY — rozšířená detekce
   if (s.includes("mistrák") || s.includes("mistrak") || 
       s.includes("turnaj") || s.includes("zápas") || s.includes("zapas") ||
+      s.includes("cup") || s.includes("pohár") || s.includes("pohar") ||
+      s.includes("liga") || s.includes("finále") || s.includes("finale") ||
+      s.includes("kvalifikace") || s.includes("oddílový") ||
       s.includes(" x ") || s.match(/\w+ x \w+/)) {
     return "match";
   }
   if (s.includes("tenis") || s.includes("🎾") || s.includes("ludka") || 
-      s.includes("libor") || s.includes("magda") || s.includes("čltk")) {
+      s.includes("libor") || s.includes("magda") || s.includes("čltk") ||
+      s.includes("sparing") || s.includes("sparring")) {
     return "tennis_training";
   }
   if (s.includes("fotbal") || s.includes("⚽") || s.includes("sparta") || 
@@ -743,6 +748,96 @@ function classifyEvent(summary) {
 function getEventsForDate(events, date) {
   const dateStr = formatDateKey(date);
   return events.filter(ev => formatDateKey(new Date(ev.date)) === dateStr);
+}
+
+// Vypočítá týdenní plán z ICS událostí (sdílená logika pro upload + auto-load)
+function computeWeekPlanFromICS(events) {
+  const expanded = expandRecurringEvents(events, 7);
+  const newPlan = {};
+  for (let i = 0; i < 7; i++) {
+    newPlan[i] = { activities: [] };
+  }
+  
+  // Najdi pondělí tohoto týdne
+  const today = new Date();
+  const dayOfWeek = today.getDay();
+  const monday = new Date(today);
+  monday.setDate(today.getDate() - (dayOfWeek === 0 ? 6 : dayOfWeek - 1));
+  monday.setHours(0, 0, 0, 0);
+  
+  // Sleduj duplicity (stejný typ + podobný čas)
+  const seenKeys = new Set();
+  
+  expanded.forEach(ev => {
+    const evDate = new Date(ev.date);
+    const diffDays = Math.floor((evDate - monday) / (1000 * 60 * 60 * 24));
+    if (diffDays < 0 || diffDays > 6) return;
+    
+    const type = classifyEvent(ev.summary);
+    
+    // Skip zrušené, schůzky, doučování
+    if (type === "cancelled" || type === "rest" || type === "school") return;
+    
+    const time = `${String(evDate.getHours()).padStart(2,'0')}:${String(evDate.getMinutes()).padStart(2,'0')}`;
+    const cleanSummary = ev.summary.replace(/[🎾⚽🏆🍕]/g, "").replace(/\?/g, "").trim();
+    
+    // Pondělní tenis "místo školy/TV"
+    const isMondayTennis = diffDays === 0 && 
+      (cleanSummary.toLowerCase().includes("škola do 10:05") || 
+       cleanSummary.toLowerCase().includes("škola do 10") ||
+       /\bškola\s+do\s+10/.test(cleanSummary.toLowerCase()));
+    
+    // Deduplikace
+    const dedupKey = `${diffDays}_${type}_${Math.floor(evDate.getHours() * 2 + evDate.getMinutes() / 30)}`;
+    if (seenKeys.has(dedupKey)) return;
+    seenKeys.add(dedupKey);
+    
+    let label = cleanSummary;
+    let timeRange = time;
+    
+    if (isMondayTennis) {
+      timeRange = "10:00-12:00";
+      label = "Tenis místo TV (2h, pak zpět do školy)";
+    }
+    
+    newPlan[diffDays].activities.push({ 
+      type, 
+      time: timeRange, 
+      label,
+      cancelled: false 
+    });
+  });
+  
+  // Přidej "škola" v pracovních dnech (Po-Pá)
+  for (let i = 0; i < 5; i++) {
+    const hasSchool = newPlan[i].activities.some(a => a.type === "school");
+    const hasMatch = newPlan[i].activities.some(a => a.type === "match");
+    const hasMondayTennisInsteadOfSchool = i === 0 && newPlan[0].activities.some(a => 
+      a.label && a.label.includes("místo TV"));
+    
+    // Pokud je den match (turnaj) — neprida se škola
+    if (hasMatch) continue;
+    
+    if (!hasSchool) {
+      if (hasMondayTennisInsteadOfSchool) {
+        newPlan[i].activities.unshift({ type: "school", time: "12:00-13:05" });
+        newPlan[i].activities.unshift({ type: "school", time: "8:00-10:00" });
+      } else {
+        newPlan[i].activities.unshift({ type: "school", time: "8:00-13:05" });
+      }
+    }
+  }
+  
+  // Seřaď aktivity podle času
+  Object.keys(newPlan).forEach(k => {
+    newPlan[k].activities.sort((a, b) => {
+      const ta = a.time?.split(/[\s-]/)[0] || "00:00";
+      const tb = b.time?.split(/[\s-]/)[0] || "00:00";
+      return ta.localeCompare(tb);
+    });
+  });
+  
+  return newPlan;
 }
 
 // ============= KOMPONENTY =============
@@ -912,37 +1007,23 @@ function MealCard({ meal, category, onReplace, onAccept, alternativeIndex = 0, i
 }
 
 function SchoolMealCard({ menu, dateKey, onAccept, isEaten }) {
+  // Stav vybraného oběda (default = doporučený)
+  const [selectedLunch, setSelectedLunch] = useState(menu?.recommendation || "lunch1");
+  
+  // Reset výběru když se změní den
+  useEffect(() => {
+    if (menu) setSelectedLunch(menu.recommendation || "lunch1");
+  }, [dateKey, menu?.recommendation]);
+  
   if (!menu) return null;
   
-  const cards = [
-    { 
-      key: "snack_morning", 
-      meal: menu.snack_morning, 
-      label: "Dopolední sváčina", 
-      icon: Apple, 
-      time: "10:00", 
-      color: "green",
-      points: 2
-    },
-    { 
-      key: "lunch_main", 
-      meal: menu[menu.recommendation || "lunch1"], 
-      label: "Oběd (doporučeno)", 
-      icon: Soup, 
-      time: "12:00", 
-      color: "orange",
-      points: 2
-    },
-    { 
-      key: "snack_afternoon", 
-      meal: menu.snack_afternoon, 
-      label: "Odpolední sváčina", 
-      icon: Cookie, 
-      time: "15:00", 
-      color: "pink",
-      points: 2
-    },
-  ];
+  // Které obědy existují (mají platný název, nejsou "—")
+  const availableLunches = ["lunch1", "lunch2", "lunch3"]
+    .filter(key => menu[key] && menu[key].name && menu[key].name !== "—" && !menu[key].name.includes("Nevaří"));
+  
+  const currentLunch = menu[selectedLunch] || menu.lunch1;
+  const isLunchEaten = isEaten(`${dateKey}_lunch_main`);
+  const recommended = menu.recommendation || "lunch1";
   
   return (
     <div className="space-y-3">
@@ -952,54 +1033,162 @@ function SchoolMealCard({ menu, dateKey, onAccept, isEaten }) {
         </div>
       )}
       
-      {cards.map(c => {
-        if (!c.meal || !c.meal.name || c.meal.name === "—") return null;
-        const Icon = c.icon;
-        const eatenKey = `${dateKey}_${c.key}`;
+      {/* Dopolední svačina */}
+      {menu.snack_morning?.name && menu.snack_morning.name !== "—" && (() => {
+        const eatenKey = `${dateKey}_snack_morning`;
         const eaten = isEaten(eatenKey);
-        
         return (
-          <div key={c.key} className={`bg-white rounded-2xl p-4 border-2 transition-all ${
+          <div className={`bg-white rounded-2xl p-4 border-2 transition-all ${
             eaten ? "border-emerald-300 bg-emerald-50/30" : "border-stone-200"
           }`}>
             <div className="flex items-start justify-between mb-2">
               <div className="flex items-center gap-2">
-                <div className={`w-8 h-8 rounded-lg bg-${c.color}-100 flex items-center justify-center`}>
-                  <Icon size={16} className={`text-${c.color}-600`} />
+                <div className="w-8 h-8 rounded-lg bg-green-100 flex items-center justify-center">
+                  <Apple size={16} className="text-green-600" />
                 </div>
                 <div>
-                  <p className="text-xs uppercase tracking-wide font-semibold text-stone-500">{c.label}</p>
-                  <p className="text-xs text-stone-400">{c.time}</p>
+                  <p className="text-xs uppercase tracking-wide font-semibold text-stone-500">Dopolední sváčina</p>
+                  <p className="text-xs text-stone-400">10:00</p>
                 </div>
               </div>
               <span className="text-xs px-2 py-0.5 bg-amber-100 text-amber-700 rounded-full font-bold flex items-center gap-1">
-                <Star size={10} />
-                {c.points} b
+                <Star size={10} /> 2 b
               </span>
             </div>
-            
-            <h3 className="font-bold text-stone-900 mb-1">{c.meal.name}</h3>
-            
+            <h3 className="font-bold text-stone-900 mb-1">{menu.snack_morning.name}</h3>
             <div className="bg-amber-50 border border-amber-200 rounded-lg p-2 mb-3">
-              <p className="text-xs text-amber-900 leading-relaxed"><strong>Proč:</strong> {c.meal.why}</p>
+              <p className="text-xs text-amber-900 leading-relaxed"><strong>Proč:</strong> {menu.snack_morning.why}</p>
             </div>
-            
             {!eaten ? (
-              <button
-                onClick={() => onAccept(c.meal, c.key, c.points)}
-                className="w-full px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 rounded-lg text-xs font-medium text-white transition-colors flex items-center justify-center gap-1"
-              >
-                <Check size={12} />
-                Splněno (+{c.points} b)
+              <button onClick={() => onAccept(menu.snack_morning, "snack_morning", 2)}
+                className="w-full px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 rounded-lg text-xs font-medium text-white flex items-center justify-center gap-1">
+                <Check size={12} /> Splněno (+2 b)
               </button>
             ) : (
               <div className="bg-emerald-100 border border-emerald-300 rounded-lg p-2 text-center">
-                <p className="text-sm font-bold text-emerald-800">✅ SPLNĚNO! +{c.points} bodů</p>
+                <p className="text-sm font-bold text-emerald-800">✅ SPLNĚNO! +2 bodů</p>
               </div>
             )}
           </div>
         );
-      })}
+      })()}
+      
+      {/* OBĚD s výběrem 1/2/3 */}
+      {availableLunches.length > 0 && (
+        <div className={`bg-white rounded-2xl p-4 border-2 transition-all ${
+          isLunchEaten ? "border-emerald-300 bg-emerald-50/30" : "border-stone-200"
+        }`}>
+          <div className="flex items-start justify-between mb-3">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-lg bg-orange-100 flex items-center justify-center">
+                <Soup size={16} className="text-orange-600" />
+              </div>
+              <div>
+                <p className="text-xs uppercase tracking-wide font-semibold text-stone-500">Oběd ve škole</p>
+                <p className="text-xs text-stone-400">12:00</p>
+              </div>
+            </div>
+            <span className="text-xs px-2 py-0.5 bg-amber-100 text-amber-700 rounded-full font-bold flex items-center gap-1">
+              <Star size={10} /> 2 b
+            </span>
+          </div>
+          
+          {/* Tlačítka pro výběr oběda */}
+          {!isLunchEaten && (
+            <div className="mb-3">
+              <p className="text-xs text-stone-500 mb-2 font-bold">Co si Bořek vybral?</p>
+              <div className="grid grid-cols-3 gap-1">
+                {availableLunches.map(lunchKey => {
+                  const num = lunchKey.replace("lunch", "");
+                  const isRec = lunchKey === recommended;
+                  const isSel = lunchKey === selectedLunch;
+                  return (
+                    <button
+                      key={lunchKey}
+                      onClick={() => setSelectedLunch(lunchKey)}
+                      className={`px-2 py-2 rounded-lg text-xs font-medium transition-all border-2 ${
+                        isSel 
+                          ? "bg-orange-500 border-orange-600 text-white shadow-md" 
+                          : "bg-stone-50 border-stone-200 text-stone-700 hover:bg-stone-100"
+                      }`}
+                    >
+                      <div className="font-bold">Oběd {num}</div>
+                      {isRec && (
+                        <div className={`text-[10px] mt-0.5 ${isSel ? "text-white/90" : "text-emerald-600"}`}>
+                          ⭐ Doporučeno
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          
+          {/* Detail vybraného/snědeného oběda */}
+          <h3 className="font-bold text-stone-900 mb-1">
+            {currentLunch.name}
+            {currentLunch.borek && <span className="ml-2 text-xs text-amber-600">{currentLunch.borek}</span>}
+          </h3>
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-2 mb-3">
+            <p className="text-xs text-amber-900 leading-relaxed"><strong>Proč:</strong> {currentLunch.why}</p>
+          </div>
+          
+          {!isLunchEaten ? (
+            <button
+              onClick={() => onAccept(currentLunch, "lunch_main", 2)}
+              className="w-full px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 rounded-lg text-xs font-medium text-white flex items-center justify-center gap-1"
+            >
+              <Check size={12} />
+              Splněno (+2 b) — {selectedLunch === "lunch1" ? "Oběd 1" : selectedLunch === "lunch2" ? "Oběd 2" : "Oběd 3"}
+            </button>
+          ) : (
+            <div className="bg-emerald-100 border border-emerald-300 rounded-lg p-2 text-center">
+              <p className="text-sm font-bold text-emerald-800">✅ SNĚDENO! +2 bodů</p>
+            </div>
+          )}
+        </div>
+      )}
+      
+      {/* Odpolední svačina */}
+      {menu.snack_afternoon?.name && menu.snack_afternoon.name !== "—" && (() => {
+        const eatenKey = `${dateKey}_snack_afternoon`;
+        const eaten = isEaten(eatenKey);
+        return (
+          <div className={`bg-white rounded-2xl p-4 border-2 transition-all ${
+            eaten ? "border-emerald-300 bg-emerald-50/30" : "border-stone-200"
+          }`}>
+            <div className="flex items-start justify-between mb-2">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-pink-100 flex items-center justify-center">
+                  <Cookie size={16} className="text-pink-600" />
+                </div>
+                <div>
+                  <p className="text-xs uppercase tracking-wide font-semibold text-stone-500">Odpolední sváčina</p>
+                  <p className="text-xs text-stone-400">15:00</p>
+                </div>
+              </div>
+              <span className="text-xs px-2 py-0.5 bg-amber-100 text-amber-700 rounded-full font-bold flex items-center gap-1">
+                <Star size={10} /> 2 b
+              </span>
+            </div>
+            <h3 className="font-bold text-stone-900 mb-1">{menu.snack_afternoon.name}</h3>
+            <div className="bg-amber-50 border border-amber-200 rounded-lg p-2 mb-3">
+              <p className="text-xs text-amber-900 leading-relaxed"><strong>Proč:</strong> {menu.snack_afternoon.why}</p>
+            </div>
+            {!eaten ? (
+              <button onClick={() => onAccept(menu.snack_afternoon, "snack_afternoon", 2)}
+                className="w-full px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 rounded-lg text-xs font-medium text-white flex items-center justify-center gap-1">
+                <Check size={12} /> Splněno (+2 b)
+              </button>
+            ) : (
+              <div className="bg-emerald-100 border border-emerald-300 rounded-lg p-2 text-center">
+                <p className="text-sm font-bold text-emerald-800">✅ SPLNĚNO! +2 bodů</p>
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }
@@ -1735,13 +1924,23 @@ function AlcarazView() {
   );
 }
 
-function WeekView({ weekPlan, setWeekPlan }) {
+function WeekView({ weekPlan, setWeekPlan, icsEvents }) {
   const [editingDay, setEditingDay] = useState(null);
+  const [syncing, setSyncing] = useState(false);
   
   const updateActivity = async (dayIdx, activities) => {
     const newPlan = { ...weekPlan, [dayIdx]: { activities } };
     setWeekPlan(newPlan);
     await storageSet(STORAGE_KEYS.WEEK_PLAN, newPlan);
+  };
+  
+  const syncFromCalendar = async () => {
+    if (!icsEvents || icsEvents.length === 0) return;
+    setSyncing(true);
+    const newPlan = computeWeekPlanFromICS(icsEvents);
+    setWeekPlan(newPlan);
+    await storageSet(STORAGE_KEYS.WEEK_PLAN, newPlan);
+    setTimeout(() => setSyncing(false), 800);
   };
   
   return (
@@ -1750,6 +1949,36 @@ function WeekView({ weekPlan, setWeekPlan }) {
         <h2 className="text-lg font-bold mb-1" style={{fontFamily: 'Georgia, serif'}}>Týdenní plán aktivit</h2>
         <p className="text-sm text-stone-600">Klikni na den pro úpravu. Změny se ukládají automaticky.</p>
       </div>
+      
+      {icsEvents && icsEvents.length > 0 && (
+        <button
+          onClick={syncFromCalendar}
+          disabled={syncing}
+          className="w-full bg-gradient-to-r from-blue-500 to-indigo-600 hover:from-blue-600 hover:to-indigo-700 disabled:opacity-60 text-white rounded-2xl p-4 shadow-md transition-all"
+        >
+          <div className="flex items-center justify-center gap-3">
+            <RefreshCw size={20} className={syncing ? "animate-spin" : ""} />
+            <div className="text-left">
+              <p className="font-bold">{syncing ? "Synchronizuji..." : "🔄 Synchronizovat z kalendáře"}</p>
+              <p className="text-xs opacity-90">Přepíše plán podle nahraného ICS</p>
+            </div>
+          </div>
+        </button>
+      )}
+      
+      {(!icsEvents || icsEvents.length === 0) && (
+        <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4">
+          <div className="flex items-start gap-3">
+            <Calendar className="text-amber-600 flex-shrink-0 mt-0.5" size={20} />
+            <div>
+              <p className="font-bold text-amber-900 mb-1">📅 Není nahraný kalendář</p>
+              <p className="text-sm text-amber-800">
+                Nahrajte ICS export v záložce <strong>Kalendář</strong>, nebo přidejte aktivity ručně níže (klikněte "Upravit").
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
       
       {DAYS_LONG.map((dayName, idx) => {
         const day = weekPlan[idx] || { activities: [] };
@@ -1889,89 +2118,7 @@ function CalendarView({ icsEvents, setIcsEvents, weekPlan, setWeekPlan, lastUpda
   };
   
   const autoSyncWeekPlan = async (events) => {
-    const expanded = expandRecurringEvents(events, 7);
-    const newPlan = {};
-    for (let i = 0; i < 7; i++) {
-      newPlan[i] = { activities: [] };
-    }
-    
-    // Najdi pondělí tohoto týdne
-    const today = new Date();
-    const dayOfWeek = today.getDay();
-    const monday = new Date(today);
-    monday.setDate(today.getDate() - (dayOfWeek === 0 ? 6 : dayOfWeek - 1));
-    monday.setHours(0, 0, 0, 0);
-    
-    // Sleduj duplicity (stejný typ + podobný čas)
-    const seenKeys = new Set();
-    
-    expanded.forEach(ev => {
-      const evDate = new Date(ev.date);
-      const diffDays = Math.floor((evDate - monday) / (1000 * 60 * 60 * 24));
-      if (diffDays < 0 || diffDays > 6) return;
-      
-      const type = classifyEvent(ev.summary);
-      
-      // Skip zrušené, schůzky, doučování
-      if (type === "cancelled" || type === "rest" || type === "school") return;
-      
-      const time = `${String(evDate.getHours()).padStart(2,'0')}:${String(evDate.getMinutes()).padStart(2,'0')}`;
-      const cleanSummary = ev.summary.replace(/[🎾⚽🏆🍕]/g, "").replace(/\?/g, "").trim();
-      
-      // Pondělní tenis "místo školy/TV" — speciální detekce
-      // Typicky "🎾 tenis / škola do 10:05, začátek 12:20 matika"
-      const isMondayTennis = diffDays === 0 && 
-        (cleanSummary.toLowerCase().includes("škola do 10:05") || 
-         cleanSummary.toLowerCase().includes("škola do 10") ||
-         /\bškola\s+do\s+10/.test(cleanSummary.toLowerCase()));
-      
-      // Deduplikace — stejný typ + čas v rozmezí 30 min = duplicate
-      const dedupKey = `${diffDays}_${type}_${Math.floor(evDate.getHours() * 2 + evDate.getMinutes() / 30)}`;
-      if (seenKeys.has(dedupKey)) return;
-      seenKeys.add(dedupKey);
-      
-      let label = cleanSummary;
-      let timeRange = time;
-      
-      if (isMondayTennis) {
-        timeRange = "10:00-12:00"; // 2h tréninku, pak zpět do školy
-        label = "Tenis místo TV (2h, pak zpět do školy)";
-      }
-      
-      newPlan[diffDays].activities.push({ 
-        type, 
-        time: timeRange, 
-        label,
-        cancelled: false 
-      });
-    });
-    
-    // Přidej "škola" v pracovních dnech (Po-Pá), pokud tam není výuka NEBO trénink místo školy
-    for (let i = 0; i < 5; i++) {
-      const hasSchool = newPlan[i].activities.some(a => a.type === "school");
-      const hasMondayTennisInsteadOfSchool = i === 0 && newPlan[0].activities.some(a => 
-        a.label && a.label.includes("místo TV"));
-      
-      if (!hasSchool) {
-        if (hasMondayTennisInsteadOfSchool) {
-          // V pondělí: škola 8-10, pak tenis 10-12, pak zpět škola 12-13:05
-          newPlan[i].activities.unshift({ type: "school", time: "12:00-13:05" });
-          newPlan[i].activities.unshift({ type: "school", time: "8:00-10:00" });
-        } else {
-          newPlan[i].activities.unshift({ type: "school", time: "8:00-13:05" });
-        }
-      }
-    }
-    
-    // Seřaď aktivity podle času
-    Object.keys(newPlan).forEach(k => {
-      newPlan[k].activities.sort((a, b) => {
-        const ta = a.time?.split(/[\s-]/)[0] || "00:00";
-        const tb = b.time?.split(/[\s-]/)[0] || "00:00";
-        return ta.localeCompare(tb);
-      });
-    });
-    
+    const newPlan = computeWeekPlanFromICS(events);
     setWeekPlan(newPlan);
     await storageSet(STORAGE_KEYS.WEEK_PLAN, newPlan);
   };
@@ -3103,6 +3250,14 @@ export default function App() {
       setIcsEvents(ics);
       setIcsLastUpdate(icsLU);
       setLoaded(true);
+      
+      // Auto-sync týdenního plánu z ICS, pokud je ICS přítomné
+      // (vždy, aby se přepočítaly aktivity pro aktuální týden)
+      if (ics && ics.length > 0) {
+        const computedPlan = computeWeekPlanFromICS(ics);
+        setWeekPlan(computedPlan);
+        await storageSet(STORAGE_KEYS.WEEK_PLAN, computedPlan);
+      }
     };
     load();
   }, []);
@@ -3173,7 +3328,7 @@ export default function App() {
         {activeTab === "points" && <PointsView points={points} eatenMeals={eatenMeals} />}
         {activeTab === "alcaraz" && <AlcarazView />}
         {activeTab === "school" && <SchoolView />}
-        {activeTab === "week" && <WeekView weekPlan={weekPlan} setWeekPlan={setWeekPlan} />}
+        {activeTab === "week" && <WeekView weekPlan={weekPlan} setWeekPlan={setWeekPlan} icsEvents={icsEvents} />}
         {activeTab === "calendar" && (
           <CalendarView 
             icsEvents={icsEvents}
